@@ -35,6 +35,8 @@ It shows up on the home page, `/work` and at `/work/<slug>` automatically. Image
 
 The form posts to `/api/contact`, handled by the Worker in `worker/index.ts`. It emails the message to hi@karmijnsimons.com through Cloudflare Email Service, sent from `website@ymar.nl` with the visitor's address as reply-to, so hitting Reply answers them directly. The binding in `wrangler.jsonc` only allows sending to that address. (Studio Heem is a separate site with its own form and inbox.)
 
+Spam protection: a hidden honeypot field (`website`), a time check (the page sends how long it was open; direct posts and submits within 3 seconds are dropped) and Cloudflare Turnstile. The Turnstile secret is the Worker secret `TURNSTILE_SECRET_KEY`; allowed hostnames are `TURNSTILE_HOSTNAMES` in `wrangler.jsonc`. Dropped and rejected submissions are logged under the Worker's Observability tab.
+
 To change the recipient: verify the new address under Compute → Email Service → Destination addresses, then update `TO` in `worker/index.ts` and `allowed_destination_addresses` in `wrangler.jsonc`.
 
 ## Deploy

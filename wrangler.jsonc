@@ -3,6 +3,12 @@
   "name": "karmijnsimons",
   "main": "worker/index.ts",
   "compatibility_date": "2026-11-01",
+  // Keeps logs, so the dashboard shows why a form submission was dropped or failed.
+  "observability": { "enabled": true },
+  "vars": {
+    // Hostnames a Turnstile token is accepted from. The secret key is a separate Worker secret: TURNSTILE_SECRET_KEY.
+    "TURNSTILE_HOSTNAMES": "karmijnsimons.com,www.karmijnsimons.com"
+  },
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",

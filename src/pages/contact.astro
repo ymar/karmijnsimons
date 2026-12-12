@@ -4,6 +4,8 @@ import Base from '../layouts/Base.astro';
 const field =
   'mt-[10px] block w-full rounded-[10px] bg-[#bbbbbb]/15 p-3 font-sans text-[14px] leading-[1.2] text-[#333] placeholder:text-[#999] outline-none focus:ring-1 focus:ring-[#999]';
 const label = 'block font-sans text-[12px] leading-[1.2] font-medium text-[#888]';
+// Turnstile (Cloudflare's spam check). The site key is public; the secret key is a Worker secret.
+const turnstileSiteKey = '0x4AAAAAAGsm4Wy2nCCNmocJ';
 ---
 
 <Base
@@ -31,8 +33,12 @@ const label = 'block font-sans text-[12px] leading-[1.2] font-medium text-[#888]
         How can I help you?
         <textarea name="message" placeholder="Tell me a bit about your project" required rows="5" class:list={[field, 'h-[132px] resize-y']}></textarea>
       </label>
-      <!-- Honeypot against spam bots -->
-      <input type="text" name="_gotcha" tabindex="-1" autocomplete="off" class="hidden" aria-hidden="true" />
+      <!-- Honeypot against spam bots: hidden, but named like a field bots like to fill -->
+      <div class="absolute -left-[9999px] h-px w-px overflow-hidden" aria-hidden="true">
+        <label for="f-website">Website</label>
+        <input id="f-website" type="text" name="website" tabindex="-1" autocomplete="off" />
+      </div>
+      <div class="cf-turnstile" data-sitekey={turnstileSiteKey} data-action="contact" data-theme="light" data-size="flexible"></div>
       <button
         type="submit"
         class="h-10 w-full rounded-[10px] bg-wine font-sans text-[14px] font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-60"
@@ -54,6 +60,7 @@ const label = 'block font-sans text-[12px] leading-[1.2] font-medium text-[#888]
   </section>
 </Base>
 
+<script is:inline src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
 <script>
   const form = document.getElementById('contact-form') as HTMLFormElement | null;
   if (form) {
@@ -66,21 +73,26 @@ const label = 'block font-sans text-[12px] leading-[1.2] font-medium text-[#888]
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       const data = new FormData(form);
-      if (data.get('_gotcha')) return;
+      // How long the page was open. Bots that post directly or fill instantly miss this or come in too low.
+      data.set('elapsed_ms', String(Math.round(performance.now())));
 
       button.disabled = true;
       button.textContent = 'Sending…';
       status.classList.add('hidden');
       try {
         const res = await fetch(form.action, { method: 'POST', body: data, headers: { Accept: 'application/json' } });
-        if (!res.ok) throw new Error(String(res.status));
+        const result = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(result.error || String(res.status));
         form.reset();
         show('Thank you! Your message has been sent.');
         // Shows up in Google Analytics as a lead (Reports → Engagement → Events).
         (window as any).gtag?.('event', 'generate_lead', { form: 'contact' });
-      } catch {
-        show('Something went wrong. Please email hi@karmijnsimons.com instead.');
+      } catch (err) {
+        const reason = err instanceof Error && !/^\d+$/.test(err.message) ? `${err.message} ` : 'Something went wrong. ';
+        show(`${reason}Or email hi@karmijnsimons.com instead.`);
       } finally {
+        // A Turnstile token is single use, so fetch a fresh one after every attempt.
+        (window as any).turnstile?.reset();
         button.disabled = false;
         button.textContent = 'Submit';
       }

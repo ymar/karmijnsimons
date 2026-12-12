@@ -21,6 +21,10 @@ interface SendEmail {
 interface Env {
   ASSETS: { fetch(request: Request): Promise<Response> };
   EMAIL: SendEmail;
+  // Turnstile secret, stored as a Worker secret (never in this repo).
+  TURNSTILE_SECRET_KEY?: string;
+  // Comma-separated hostnames a Turnstile token may come from, set in wrangler.jsonc.
+  TURNSTILE_HOSTNAMES?: string;
 }
 
 // Must be a verified destination address on the Cloudflare account (Email Service > Destination addresses).
@@ -30,6 +34,10 @@ const TO = 'hi@karmijnsimons.com';
 const FROM = { email: 'website@ymar.nl', name: 'Karmijn Simons website' };
 const SITE = 'karmijnsimons.com';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// Nobody fills in this form within 3 seconds of the page loading.
+const MIN_FILL_MS = 3000;
+// Must match data-action on the Turnstile widget in src/pages/contact.astro.
+const TURNSTILE_ACTION = 'contact';
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -45,8 +53,12 @@ async function handleContact(request: Request, env: Env): Promise<Response> {
     return json({ ok: false, error: 'Invalid form data' }, 400);
   }
 
-  // Honeypot: real visitors never see or fill this field. Pretend it worked.
-  if (clean(data.get('_gotcha'), 200)) return json({ ok: true });
+  // Spam is dropped silently: the bot gets "ok" and learns nothing.
+  const spamReason = detectSpam(data);
+  if (spamReason) {
+    console.log('Contact skipped:', spamReason);
+    return json({ ok: true });
+  }
 
   const name = clean(data.get('name'), 200);
   const email = clean(data.get('email'), 320);
@@ -54,6 +66,11 @@ async function handleContact(request: Request, env: Env): Promise<Response> {
 
   if (!message) return json({ ok: false, error: 'Message is required' }, 400);
   if (email && !EMAIL_RE.test(email)) return json({ ok: false, error: 'Invalid email address' }, 400);
+
+  // Turnstile: ask Cloudflare whether the token in the form is genuine.
+  if (!(await verifyTurnstile(data.get('cf-turnstile-response'), request, env))) {
+    return json({ ok: false, error: 'The spam check failed. Please try again.' }, 400);
+  }
 
   const subject = `[${SITE}] New enquiry${name ? ` from ${name}` : ''}`.replace(/[\r\n]+/g, ' ');
   const text = [
@@ -83,6 +100,67 @@ async function handleContact(request: Request, env: Env): Promise<Response> {
     const e = err as { code?: string; message?: string };
     console.error('Contact form send failed:', e.code, e.message);
     return json({ ok: false, error: 'Could not send message' }, 502);
+  }
+}
+
+function detectSpam(data: FormData): string | null {
+  // Honeypot: a hidden field that looks like an ordinary website field to bots.
+  if (clean(data.get('website'), 200)) return 'honeypot filled';
+
+  // Only the page itself sends elapsed_ms. Without it, something posted straight to /api/contact.
+  const elapsed = Number(data.get('elapsed_ms'));
+  if (!Number.isFinite(elapsed) || elapsed < MIN_FILL_MS) return `too fast or no page (${data.get('elapsed_ms') ?? 'missing'})`;
+
+  return null;
+}
+
+async function verifyTurnstile(token: FormDataEntryValue | null, request: Request, env: Env): Promise<boolean> {
+  // Without the secret the form keeps working, so a deploy before setting it breaks nothing.
+  if (!env.TURNSTILE_SECRET_KEY) {
+    console.warn('Turnstile skipped: TURNSTILE_SECRET_KEY is not set');
+    return true;
+  }
+  if (typeof token !== 'string' || !token || token.length > 2048) {
+    console.log('Contact rejected: no valid Turnstile token');
+    return false;
+  }
+
+  const hostnames = new Set((env.TURNSTILE_HOSTNAMES ?? '').split(',').map((h) => h.trim()).filter(Boolean));
+  if (!hostnames.size) {
+    console.error('Turnstile: TURNSTILE_HOSTNAMES is empty');
+    return false;
+  }
+
+  const body = new URLSearchParams({ secret: env.TURNSTILE_SECRET_KEY, response: token });
+  const ip = request.headers.get('CF-Connecting-IP');
+  if (ip) body.set('remoteip', ip);
+
+  try {
+    const response = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+      method: 'POST',
+      body,
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) {
+      console.error('Turnstile verify HTTP', response.status);
+      return false;
+    }
+    const result = (await response.json()) as { success?: boolean; action?: string; hostname?: string; 'error-codes'?: string[] };
+    // Some valid tokens come back without an action. Only a different action counts as a failure.
+    const actionOk = !result.action || result.action === TURNSTILE_ACTION;
+    const passed = result.success === true && actionOk && hostnames.has(result.hostname ?? '');
+    if (!passed) {
+      console.log('Contact rejected: Turnstile failed', JSON.stringify({
+        success: result.success,
+        errors: result['error-codes'],
+        action: result.action,
+        hostname: result.hostname,
+      }));
+    }
+    return passed;
+  } catch (err) {
+    console.error('Turnstile verify failed', err);
+    return false;
   }
 }
 
