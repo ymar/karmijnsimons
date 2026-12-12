@@ -25,6 +25,8 @@ interface Env {
   TURNSTILE_SECRET_KEY?: string;
   // Comma-separated hostnames a Turnstile token may come from, set in wrangler.jsonc.
   TURNSTILE_HOSTNAMES?: string;
+  // Workers rate limiting binding, configured in wrangler.jsonc.
+  FORM_LIMITER?: { limit(options: { key: string }): Promise<{ success: boolean }> };
 }
 
 // Must be a verified destination address on the Cloudflare account (Email Service > Destination addresses).
@@ -46,6 +48,15 @@ const clean = (v: FormDataEntryValue | null, max: number) =>
   typeof v === 'string' ? v.trim().slice(0, max) : '';
 
 async function handleContact(request: Request, env: Env): Promise<Response> {
+  // A few attempts per minute per IP address, so a bot can't keep trying forever.
+  if (env.FORM_LIMITER) {
+    const { success } = await env.FORM_LIMITER.limit({ key: request.headers.get('CF-Connecting-IP') ?? 'unknown' });
+    if (!success) {
+      console.log('Contact rate limited');
+      return json({ ok: false, error: 'Too many messages in a row. Please try again in a minute.' }, 429);
+    }
+  }
+
   let data: FormData;
   try {
     data = await request.formData();
@@ -65,7 +76,7 @@ async function handleContact(request: Request, env: Env): Promise<Response> {
   const message = clean(data.get('message'), 10_000);
 
   if (!message) return json({ ok: false, error: 'Message is required' }, 400);
-  if (email && !EMAIL_RE.test(email)) return json({ ok: false, error: 'Invalid email address' }, 400);
+  if (!EMAIL_RE.test(email)) return json({ ok: false, error: 'Please enter a valid email address' }, 400);
 
   // Turnstile: ask Cloudflare whether the token in the form is genuine.
   if (!(await verifyTurnstile(data.get('cf-turnstile-response'), request, env))) {
@@ -146,9 +157,8 @@ async function verifyTurnstile(token: FormDataEntryValue | null, request: Reques
       return false;
     }
     const result = (await response.json()) as { success?: boolean; action?: string; hostname?: string; 'error-codes'?: string[] };
-    // Some valid tokens come back without an action. Only a different action counts as a failure.
-    const actionOk = !result.action || result.action === TURNSTILE_ACTION;
-    const passed = result.success === true && actionOk && hostnames.has(result.hostname ?? '');
+    // A token from the real form always carries this action. Without it, the token was made outside the form.
+    const passed = result.success === true && result.action === TURNSTILE_ACTION && hostnames.has(result.hostname ?? '');
     if (!passed) {
       console.log('Contact rejected: Turnstile failed', JSON.stringify({
         success: result.success,

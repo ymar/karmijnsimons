@@ -18,6 +18,10 @@
     "run_worker_first": ["/api/*"]
   },
   // Cloudflare Email Service. Locked to Karmijn's address so the form can't be used to mail anyone else.
+  // Rate limiting for the contact form: 5 attempts per minute per IP address. namespace_id is unique within the account.
+  "ratelimits": [
+    { "name": "FORM_LIMITER", "namespace_id": "1002", "simple": { "limit": 5, "period": 60 } }
+  ],
   "send_email": [
     {
       "name": "EMAIL",
